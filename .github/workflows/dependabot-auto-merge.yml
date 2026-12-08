@@ -1,0 +1,175 @@
+# Reusable: approve and squash-merge Dependabot PRs whose update type is allowed, once the required checks and every
+# other check on the head commit pass. Majors and failed checks are left for a human, with a PR comment and a Slack
+# alert on failure. See dependabot-auto-merge/README.md.
+name: Dependabot Auto-Merge
+
+on:
+  workflow_call:
+    inputs:
+      required-checks:
+        description: "Check-run names that must run and succeed, one per line"
+        required: true
+        type: string
+      update-types:
+        description: "Dependabot update types to merge, one per line"
+        required: false
+        type: string
+        default: |
+          version-update:semver-patch
+          version-update:semver-minor
+      deploy-dispatch:
+        description: >-
+          repository_dispatch event types to send after merging, one per line. "path/prefix/:event" sends the
+          event only when the PR changes a file under that prefix. Merges made with GITHUB_TOKEN do not trigger push
+          workflows, so this is how a merge reaches a deploy.
+        required: false
+        type: string
+        default: ""
+      checks-timeout-minutes:
+        description: "How long to wait for checks before giving up (at most 120)"
+        required: false
+        type: number
+        default: 90
+    secrets:
+      SLACK_DEPENDABOT_CHANNEL_WEBHOOK:
+        description: "Org Dependabot secret: Dependabot runs cannot read Actions secrets"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  auto-merge:
+    name: Auto-merge Dependabot update
+    if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Decide whether to merge
+        id: decide
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          ALLOWED: ${{ inputs.update-types }}
+        run: |
+          if [ -n "$UPDATE_TYPE" ] && grep -qxF "$UPDATE_TYPE" <<<"$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//' <<<"$ALLOWED")"; then
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Not merging ${UPDATE_TYPE:-an unknown update type}: left for a human." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Wait for checks on the head commit
+        id: checks
+        if: steps.decide.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REQUIRED: ${{ inputs.required-checks }}
+          TIMEOUT_MINUTES: ${{ inputs.checks-timeout-minutes }}
+        run: |
+          required=$(sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' <<<"$REQUIRED")
+          [ "$TIMEOUT_MINUTES" -gt 120 ] && TIMEOUT_MINUTES=120
+          deadline=$(( $(date +%s) + TIMEOUT_MINUTES * 60 ))
+          # Other workflows may register their check runs after this job starts.
+          sleep 60
+          stable=0
+          while true; do
+            # Skip this run's own jobs: they share its run id.
+            runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs" \
+              --jq ".check_runs[] | select(.details_url | contains(\"/runs/$GITHUB_RUN_ID/\") | not)
+                    | [.name, .status, (.conclusion // \"\")] | @tsv")
+            failed=$(awk -F'\t' '$3 ~ /^(failure|cancelled|timed_out|action_required|startup_failure|stale)$/' <<<"$runs")
+            if [ -n "$failed" ]; then
+              { echo "Checks failed, not merging:"; echo "$failed"; } | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            missing=""
+            while IFS= read -r name; do
+              awk -F'\t' -v c="$name" '$1 == c && $3 == "success" { found = 1 } END { exit !found }' <<<"$runs" \
+                || missing+="$name"$'\n'
+            done <<<"$required"
+            pending=$(awk -F'\t' '$2 != "completed"' <<<"$runs")
+            if [ -z "$missing" ] && [ -z "$pending" ]; then
+              stable=$((stable + 1))
+              if [ "$stable" -ge 2 ]; then
+                echo "can-merge=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              stable=0
+            fi
+            if [ "$(date +%s)" -gt "$deadline" ]; then
+              { echo "Timed out after $TIMEOUT_MINUTES minutes."; echo "Required checks not passed:"; echo "$missing"
+                echo "Still running:"; echo "$pending"; } | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            sleep 30
+          done
+
+      - name: Approve and merge
+        if: steps.checks.outputs.can-merge == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+        run: |
+          gh pr review --approve "$PR_URL" \
+            --body "Auto-approved: $UPDATE_TYPE for $DEPENDENCY_NAMES, all checks passed."
+          gh pr merge --squash --delete-branch "$PR_URL"
+
+      - name: Dispatch deploys
+        if: steps.checks.outputs.can-merge == 'true' && inputs.deploy-dispatch != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          DISPATCH: ${{ inputs.deploy-dispatch }}
+        run: |
+          changed=$(gh pr diff --name-only "$PR_URL")
+          sed 's/^[[:space:]]*//;s/[[:space:]]*$//;/^$/d' <<<"$DISPATCH" | while IFS= read -r line; do
+            prefix=""; event="$line"
+            if [[ "$line" == *:* ]]; then prefix="${line%%:*}"; event="${line#*:}"; fi
+            hit=""
+            [ -z "$prefix" ] && hit=1
+            while IFS= read -r f; do [[ -n "$prefix" && "$f" == "$prefix"* ]] && hit=1; done <<<"$changed"
+            if [ -n "$hit" ]; then
+              echo "Dispatching $event"
+              gh api "repos/$GITHUB_REPOSITORY/dispatches" -f event_type="$event"
+            fi
+          done
+
+      - name: Comment on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh pr comment "$PR_URL" --body "Auto-merge stopped: a check failed or did not pass in time. A human needs to review this PR. [Run]($RUN_URL)"
+
+  notify-slack:
+    name: Slack alert
+    needs: auto-merge
+    if: failure()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Post to Slack
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEPENDABOT_CHANNEL_WEBHOOK }}
+          TEXT: >-
+            Dependabot auto-merge failed in ${{ github.repository }}:
+            <${{ github.event.pull_request.html_url }}|${{ github.event.pull_request.title }}>
+            (<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|run>)
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "::warning::SLACK_DEPENDABOT_CHANNEL_WEBHOOK Dependabot secret is not set; no Slack alert sent."
+            exit 0
+          fi
+          jq -n --arg text "$TEXT" '{text: $text}' | curl -sf -X POST -H 'Content-Type: application/json' --data @- "$SLACK_WEBHOOK_URL"
