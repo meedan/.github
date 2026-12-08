@@ -46,6 +46,10 @@ jobs:
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 130
+    # A new Dependabot push cancels the run still polling the old head.
+    concurrency:
+      group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -120,10 +124,11 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
           DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           gh pr review --approve "$PR_URL" \
             --body "Auto-approved: $UPDATE_TYPE for $DEPENDENCY_NAMES, all checks passed."
-          gh pr merge --squash --delete-branch "$PR_URL"
+          gh pr merge --squash --delete-branch --match-head-commit "$HEAD_SHA" "$PR_URL"
 
       - name: Dispatch deploys
         if: steps.checks.outputs.can-merge == 'true' && inputs.deploy-dispatch != ''
