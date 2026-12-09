@@ -118,6 +118,7 @@ jobs:
           done
 
       - name: Approve and merge
+        id: merge
         if: steps.checks.outputs.can-merge == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -128,10 +129,22 @@ jobs:
         run: |
           gh pr review --approve "$PR_URL" \
             --body "Auto-approved: $UPDATE_TYPE for $DEPENDENCY_NAMES, all checks passed."
-          gh pr merge --squash --delete-branch --match-head-commit "$HEAD_SHA" "$PR_URL"
+          if out=$(gh pr merge --squash --delete-branch --match-head-commit "$HEAD_SHA" "$PR_URL" 2>&1); then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$out"
+          # Dependabot rebases a conflicting or outdated PR itself; the push starts a new run that retries.
+          if grep -qiE 'merge conflict|head branch was modified' <<<"$out"; then
+            echo "Not merged: the PR conflicts with its base or its head moved. Waiting for Dependabot to rebase." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+            gh pr comment "$PR_URL" --body "Auto-merge paused: this PR conflicts with its base branch or its head moved. Dependabot rebases it, and the next run retries the merge."
+            exit 0
+          fi
+          exit 1
 
       - name: Dispatch deploys
-        if: steps.checks.outputs.can-merge == 'true' && inputs.deploy-dispatch != ''
+        if: steps.merge.outputs.merged == 'true' && inputs.deploy-dispatch != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
@@ -157,7 +170,7 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          gh pr comment "$PR_URL" --body "Auto-merge stopped: a check failed or did not pass in time. A human needs to review this PR. [Run]($RUN_URL)"
+          gh pr comment "$PR_URL" --body "Auto-merge stopped: a check failed or timed out, or the merge failed. A human needs to review this PR. [Run]($RUN_URL)"
 
   notify-slack:
     name: Slack alert

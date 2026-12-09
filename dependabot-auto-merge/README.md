@@ -9,6 +9,7 @@ that gives every repo the same Dependabot handling:
 - **Rebases**: a new Dependabot push cancels the run still waiting on the old commit, and the merge only goes
   through if the PR head is still the commit whose checks passed.
 - **Failed or timed-out checks** stop the merge, comment on the PR and post a Slack alert.
+- **Merge conflicts** comment on the PR without a Slack alert. Dependabot rebases the PR and the next run retries.
 - **Deploys**: optionally sends `repository_dispatch` events after merging, because a merge made with `GITHUB_TOKEN`
   does not trigger `push` workflows.
 
