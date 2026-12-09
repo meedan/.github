@@ -1,6 +1,6 @@
 # Reusable: approve and squash-merge Dependabot PRs whose update type is allowed, once the required checks and every
 # other check on the head commit pass. Majors and failed checks are left for a human, with a PR comment and a Slack
-# alert on failure. See dependabot-auto-merge/README.md.
+# alert. See dependabot-auto-merge/README.md.
 name: Dependabot Auto-Merge
 
 on:
@@ -43,6 +43,8 @@ permissions:
 jobs:
   auto-merge:
     name: Auto-merge Dependabot update
+    outputs:
+      skipped: ${{ steps.skipped.outputs.posted }}
     if: github.actor == 'dependabot[bot]' && github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 130
@@ -68,6 +70,24 @@ jobs:
           else
             echo "Not merging ${UPDATE_TYPE:-an unknown update type}: left for a human." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Comment on skipped update
+        id: skipped
+        if: steps.decide.outputs.merge != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEPENDENCY_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+        run: |
+          # Rebases rerun this workflow: comment once per PR.
+          marker="<!-- dependabot-auto-merge:skipped -->"
+          if gh pr view "$PR_URL" --json comments --jq '.comments[].body' | grep -qF "$marker"; then
+            exit 0
+          fi
+          gh pr comment "$PR_URL" --body "Auto-merge skipped: ${UPDATE_TYPE:-unknown update type} for $DEPENDENCY_NAMES is not auto-merged. A human needs to review this PR.
+          $marker"
+          echo "posted=true" >> "$GITHUB_OUTPUT"
 
       - name: Wait for checks on the head commit
         id: checks
@@ -175,14 +195,15 @@ jobs:
   notify-slack:
     name: Slack alert
     needs: auto-merge
-    if: failure()
+    if: always() && (needs.auto-merge.result == 'failure' || needs.auto-merge.outputs.skipped == 'true')
     runs-on: ubuntu-24.04
     steps:
       - name: Post to Slack
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_DEPENDABOT_CHANNEL_WEBHOOK }}
           TEXT: >-
-            Dependabot auto-merge failed in ${{ github.repository }}:
+            ${{ needs.auto-merge.result == 'failure' && 'Dependabot auto-merge failed' || 'Dependabot update needs a human review' }}
+            in ${{ github.repository }}:
             <${{ github.event.pull_request.html_url }}|${{ github.event.pull_request.title }}>
             (<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|run>)
         run: |

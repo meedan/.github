@@ -5,7 +5,7 @@ that gives every repo the same Dependabot handling:
 
 - **Patch and minor updates** are approved and squash-merged by `github-actions` once the required checks and every
   other check on the PR pass.
-- **Major updates** are left for a human.
+- **Major updates** are left for a human, with one PR comment and one Slack alert per PR.
 - **Rebases**: a new Dependabot push cancels the run still waiting on the old commit, and the merge only goes
   through if the PR head is still the commit whose checks passed.
 - **Failed or timed-out checks** stop the merge, comment on the PR and post a Slack alert.
